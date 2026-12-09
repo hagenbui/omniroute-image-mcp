@@ -35,7 +35,7 @@ class Tests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.env = patch.dict(os.environ, {'OMNIROUTE_IMAGE_OUTPUT_DIR': self.tmp.name, 'OMNIROUTE_IMAGE_CLIENT': 'claude-desktop', 'OMNIROUTE_IMAGE_API_KEY': 'fake-test-key', 'OMNIROUTE_IMAGE_BASE_URL': 'http://127.0.0.1:1/v1', 'OMNIROUTE_IMAGE_MODEL': 'codex/test-image', 'OMNIROUTE_IMAGE_TIMEOUT_SECONDS': '5'})
+        self.env = patch.dict(os.environ, {'OMNIROUTE_IMAGE_OUTPUT_DIR': self.tmp.name, 'OMNIROUTE_IMAGE_CLIENT': 'claude-desktop', 'OMNIROUTE_IMAGE_API_KEY': 'fake-test-key', 'OMNIROUTE_IMAGE_BASE_URL': 'http://127.0.0.1:1/v1', 'OMNIROUTE_IMAGE_MODEL': 'codex/test-image', 'OMNIROUTE_IMAGE_GEMINI_MODEL': '', 'OMNIROUTE_IMAGE_TIMEOUT_SECONDS': '5'})
         self.env.start()
         self.addCleanup(self.env.stop)
         sid = json.loads(s.create_session({})['content'][0]['text'])['session_id']
@@ -239,7 +239,77 @@ class Tests(unittest.TestCase):
                 tickets.append(json.loads(result['content'][0]['text'])['ticket'])
                 self.assertEqual(s.dispatch({'method':'tools/call','params':{'name':'fetch_image','arguments':{'ticket':tickets[-1]}}})['content'][1]['data'], PAYLOAD['data'][0]['b64_json'])
         self.assertNotEqual(*tickets)
-        self.assertEqual([(c['model'], c['prompt']) for c in calls], [('codex/test-image', 'three lanterns'), ('antigravity/gemini-3.1-flash-image', 'three lanterns')])
+        self.assertEqual([(c['model'], c['prompt']) for c in calls], [('codex/test-image', 'three lanterns'), ('antigravity/gemini-nano-banana-3', 'three lanterns')])
+
+    def test_gemini_model_name_comes_from_config(self):
+        self.assertEqual(s.configuration('gemini')[1], 'antigravity/gemini-nano-banana-3')
+        with patch.dict(os.environ, {'OMNIROUTE_IMAGE_GEMINI_MODEL': 'acme/gemini-image'}):
+            self.assertEqual(s.configuration('gemini')[1], 'acme/gemini-image')
+
+    def gemini_attempts(self, error_body, env=None):
+        calls = []
+        def provider(request, **kwargs):
+            calls.append(json.loads(request.data)['model'])
+            if len(calls) == 1:
+                raise urllib.error.HTTPError('http://test', 503, 'unavailable', {}, io.BytesIO(error_body))
+            return Response(json.dumps(PAYLOAD).encode())
+        with patch.dict(os.environ, env or {}), patch.object(s.urllib.request, 'urlopen', side_effect=provider):
+            try:
+                result = s.generate(dict(self.args, model='gemini'))
+            except s.OutcomeUnknown as exc:
+                result = exc
+        return calls, result
+
+    def test_nano_banana_without_capacity_falls_back_to_gemini_3_1(self):
+        calls, result = self.gemini_attempts(b'{"error":{"message":"No capacity available for model gemini-nano-banana-3 on the server"}}')
+        self.assertEqual(calls, ['antigravity/gemini-nano-banana-3', 'antigravity/gemini-3.1-flash-image'])
+        info = json.loads(result['content'][0]['text'])
+        self.assertEqual(info['model'], 'antigravity/gemini-3.1-flash-image')
+        self.assertIn('fallback', info['note'])
+
+    def test_other_gemini_failures_do_not_fall_back(self):
+        calls, result = self.gemini_attempts(b'{"error":{"message":"upstream exploded"}}')
+        self.assertEqual(calls, ['antigravity/gemini-nano-banana-3'])
+        self.assertIsInstance(result, s.OutcomeUnknown)
+
+    def test_empty_fallback_setting_disables_fallback(self):
+        calls, result = self.gemini_attempts(b'{"error":{"message":"No capacity available"}}', {'OMNIROUTE_IMAGE_GEMINI_FALLBACK_MODEL': ''})
+        self.assertEqual(calls, ['antigravity/gemini-nano-banana-3'])
+        self.assertIsInstance(result, s.OutcomeUnknown)
+
+    def upload(self, url):
+        ticket = self.args['session_id'] + ':' + self.rid
+        return s.dispatch({'method':'tools/call','params':{'name':'upload_image_to_figma','arguments':{'ticket':ticket,'upload_url':url}}})
+
+    def test_figma_upload_posts_the_saved_png(self):
+        (self.folder / (self.rid + '.png')).write_bytes(PNG)
+        url = 'https://mcp.figma.com/mcp/upload/002bb803-5e92-420f-bf91-873b3e702760/submit?scaleMode=FIT&currentPageId=5%3A2'
+        opener = Mock(); opener.open.return_value = Response(b'{"ok":true}')
+        with patch.object(s.urllib.request, 'build_opener', return_value=opener) as build:
+            result = self.upload(url)
+        self.assertFalse(result.get('isError'), result)
+        request = opener.open.call_args[0][0]
+        self.assertTrue(any(isinstance(h, s.NoRedirect) for h in build.call_args[0]))
+        self.assertEqual((request.full_url, request.get_method(), request.data, request.get_header('Content-type')), (url, 'POST', PNG, 'image/png'))
+
+    def test_figma_upload_refuses_other_destinations(self):
+        (self.folder / (self.rid + '.png')).write_bytes(PNG)
+        good = 'mcp.figma.com/mcp/upload/002bb803-5e92-420f-bf91-873b3e702760/submit'
+        with patch.object(s.urllib.request, 'build_opener') as upstream:
+            for url in ('http://' + good, 'https://evil.com/' + good, 'https://mcp.figma.com.evil.com/mcp/upload/002bb803-5e92-420f-bf91-873b3e702760/submit',
+                        'https://user@' + good, 'https://mcp.figma.com:8443/mcp/upload/002bb803-5e92-420f-bf91-873b3e702760/submit',
+                        'https://mcp.figma.com/mcp/other', 'https://mcp.figma.com/mcp/upload/../../v1/files/submit', None,
+                        'https://mcp.figma.co\tm/mcp/upload/002bb803-5e92-420f-bf91-873b3e702760/submit', 'https://mcp.figma.com:0/mcp/upload/002bb803-5e92-420f-bf91-873b3e702760/submit',
+                        'https://@mcp.figma.com/mcp/upload/002bb803-5e92-420f-bf91-873b3e702760/submit'):
+                self.assertTrue(self.upload(url).get('isError'), url)
+            upstream.assert_not_called()
+
+    def test_figma_upload_needs_a_finished_image(self):
+        with patch.object(s.urllib.request, 'urlopen') as upstream:
+            result = self.upload('https://mcp.figma.com/mcp/upload/002bb803-5e92-420f-bf91-873b3e702760/submit')
+        self.assertTrue(result.get('isError'))
+        self.assertIn('fetch_image', result['content'][0]['text'])
+        upstream.assert_not_called()
 
     def test_unknown_model_rejected_before_queueing(self):
         with patch.object(s, 'ROOT', Path(self.tmp.name)), patch.object(s, 'run_detached') as run:

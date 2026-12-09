@@ -1,13 +1,13 @@
 {
   "name": "omniroute-images",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "author": { "name": "Hagen Bui" },
-  "description": "Generate, edit, recover, and compare images through the OmniRoute SSH bridge on macOS.",
+  "description": "Generate, edit, recover, and compare GPT and Gemini images through an OmniRoute-compatible image endpoint on macOS.",
   "mcpServers": {
     "images": {
       "command": "/bin/sh",
       "args": [
-        "${CLAUDE_PLUGIN_ROOT}/launch-remote.sh",
+        "${CLAUDE_PLUGIN_ROOT}/launch.sh",
         "claude-code",
         "${HOME}/Library/Application Support/openai-image-mcp/image.env"
       ]
