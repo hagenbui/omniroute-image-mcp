@@ -33,7 +33,7 @@ def configuration(selection='gpt'):
     if parsed.scheme == 'http' and parsed.hostname not in ('localhost', '127.0.0.1', '::1'):
         raise ValueError('Use HTTPS for a remote OmniRoute endpoint.')
     if selection == 'gemini':
-        return url, 'antigravity/gemini-3.1-flash-image'
+        return url, os.environ.get('OMNIROUTE_IMAGE_GEMINI_MODEL', '').strip() or 'antigravity/gemini-nano-banana-3'
     if selection != 'gpt':
         raise ValueError('Choose model gpt or gemini.')
     model = os.environ.get('OMNIROUTE_IMAGE_MODEL')
@@ -278,7 +278,7 @@ def generate(args):
         try:
             from PIL import features
         except ImportError:
-            raise ValueError('Install Pillow on the image worker before using Gemini.') from None
+            raise ValueError('Gemini needs Pillow for the Python that runs server.py (on macOS: /usr/bin/python3 -m pip install --user Pillow).') from None
         if not all(features.check(codec) for codec in ('jpg', 'webp', 'zlib')):
             raise ValueError('Gemini needs Pillow with JPEG and WebP decoding and PNG encoding on the image worker.')
     payload = {'model': model, 'prompt': prompt, 'n': 1, 'output_format': 'png', 'response_format': 'b64_json'}
@@ -313,50 +313,60 @@ def generate(args):
             marker.write('Request reserved; recover using this session_id and request_id.')
     except FileExistsError:
         raise ValueError('This request ID was already submitted. Recover this exact session/request; do not resubmit it.') from None
-    request = urllib.request.Request(
-        base_url + endpoint,
-        data=json.dumps(payload).encode(),
-        headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', 'User-Agent': 'Claude-Image-MCP/1.0'},
-        method='POST',
-    )
+    # Nano Banana 3 is often out of capacity; that refusal comes before any generation, so one fallback is safe.
+    fallback = os.environ.get('OMNIROUTE_IMAGE_GEMINI_FALLBACK_MODEL', 'antigravity/gemini-3.1-flash-image').strip()
+    models = [model] + ([fallback] if selection == 'gemini' and fallback and fallback != model else [])
     started = time.monotonic()
-    write_state(folder / (rid + '.state.json'), {'status': 'running', 'submitted': True, 'selection': selection, 'model': model})
-    try:
-        with urllib.request.urlopen(request, timeout=float(os.environ.get('OMNIROUTE_IMAGE_TIMEOUT_SECONDS', '600'))) as response:
-            provider_request_id = response.headers.get('x-request-id')
-            write_state(folder / (rid + '.state.json'), {'provider_request_id': provider_request_id})
-            raw = response.read(48 * 1024 * 1024 + 1)
-            if len(raw) > 48 * 1024 * 1024:
-                raise ValueError('Provider response exceeds 48 MiB.')
-            result = json.loads(raw)
-            if not isinstance(result, dict):
-                raise ValueError('Provider returned an invalid response object.')
-            write_state(folder / (rid + '.state.json'), {'usage': result.get('usage'),
-                        'duration_seconds': round(time.monotonic() - started, 3),
-                        'model': model, 'size': payload['size'], 'quality': payload['quality']})
-    except urllib.error.HTTPError as exc:
-        write_state(folder / (rid + '.state.json'), {'provider_request_id': (exc.headers or {}).get('x-request-id')})
+    for attempt, model in enumerate(models):
+        payload['model'] = model
+        request = urllib.request.Request(
+            base_url + endpoint,
+            data=json.dumps(payload).encode(),
+            headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', 'User-Agent': 'Claude-Image-MCP/1.0'},
+            method='POST',
+        )
+        write_state(folder / (rid + '.state.json'), {'status': 'running', 'submitted': True, 'selection': selection, 'model': model})
         try:
-            raw = exc.read(16384).decode(errors='replace')
-        except (OSError, http.client.HTTPException):
-            raw = ''
-        try:
-            parsed = json.loads(raw)
-            error = parsed.get('error', parsed) if isinstance(parsed, dict) else parsed
-            detail = error.get('message', error.get('detail', '')) if isinstance(error, dict) else error
-            if not isinstance(detail, str):
+            with urllib.request.urlopen(request, timeout=float(os.environ.get('OMNIROUTE_IMAGE_TIMEOUT_SECONDS', '600'))) as response:
+                provider_request_id = response.headers.get('x-request-id')
+                write_state(folder / (rid + '.state.json'), {'provider_request_id': provider_request_id})
+                raw = response.read(48 * 1024 * 1024 + 1)
+                if len(raw) > 48 * 1024 * 1024:
+                    raise ValueError('Provider response exceeds 48 MiB.')
+                result = json.loads(raw)
+                if not isinstance(result, dict):
+                    raise ValueError('Provider returned an invalid response object.')
+                write_state(folder / (rid + '.state.json'), {'usage': result.get('usage'),
+                            'duration_seconds': round(time.monotonic() - started, 3),
+                            'model': model, 'size': payload['size'], 'quality': payload['quality']})
+            break
+        except urllib.error.HTTPError as exc:
+            write_state(folder / (rid + '.state.json'), {'provider_request_id': (exc.headers or {}).get('x-request-id')})
+            try:
+                raw = exc.read(16384).decode(errors='replace')
+            except (OSError, http.client.HTTPException):
+                raw = ''
+            try:
+                parsed = json.loads(raw)
+                error = parsed.get('error', parsed) if isinstance(parsed, dict) else parsed
+                detail = error.get('message', error.get('detail', '')) if isinstance(error, dict) else error
+                if not isinstance(detail, str):
+                    detail = ''
+            except ValueError:
                 detail = ''
-        except ValueError:
-            detail = ''
-        detail = detail.replace(key, '[redacted]')
-        detail = re.sub(r'(?i)bearer\s+\S+|\bsk-[A-Za-z0-9_-]+', '[redacted]', detail)
-        detail = ' '.join(detail.split())[:800]
-        if not detail:
-            detail = ('Gateway/provider failure; the server returned no JSON error details.'
-                      if exc.code >= 500 else 'Request rejected by OmniRoute.')
-        raise (OutcomeUnknown if exc.code >= 500 or exc.code == 408 else ValueError)('OmniRoute HTTP %s: %s Do not automatically retry or reduce quality; check recovered images before resubmitting.' % (exc.code, detail)) from None
-    except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ConnectionError):
-        raise OutcomeUnknown('OmniRoute connection failed or timed out. Check network access before retrying; a timed-out request may still be billed.') from None
+            detail = detail.replace(key, '[redacted]')
+            detail = re.sub(r'(?i)bearer\s+\S+|\bsk-[A-Za-z0-9_-]+', '[redacted]', detail)
+            detail = ' '.join(detail.split())[:800]
+            if not detail:
+                detail = ('Gateway/provider failure; the server returned no JSON error details.'
+                          if exc.code >= 500 else 'Request rejected by OmniRoute.')
+            if exc.code == 503 and 'no capacity' in detail.lower() and attempt + 1 < len(models):
+                background_note += (' %s had no capacity, so this image used the fallback model %s. Label it with that model.'
+                                    % (model, models[attempt + 1]))
+                continue
+            raise (OutcomeUnknown if exc.code >= 500 or exc.code == 408 else ValueError)('OmniRoute HTTP %s: %s Do not automatically retry or reduce quality; check recovered images before resubmitting.' % (exc.code, detail)) from None
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ConnectionError):
+            raise OutcomeUnknown('OmniRoute connection failed or timed out. Check network access before retrying; a timed-out request may still be billed.') from None
     items = result.get('data')
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):
         raise ValueError('OmniRoute returned no image data.')
@@ -588,6 +598,49 @@ def handle_request(message):
     send(response)
 
 
+FIGMA_UPLOAD_PATH = re.compile(r'/mcp/upload/[0-9A-Za-z-]{1,64}/submit')
+FIGMA_UPLOAD_LIMIT = 10 * 1024 * 1024
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None  # a redirect becomes an HTTPError instead of a request to another host
+
+
+def upload_to_figma(args):
+    """Send a finished image to a single-use upload URL from Figma's upload_assets tool."""
+    if not isinstance(args, dict) or set(args) != {'ticket', 'upload_url'} or not isinstance(args['ticket'], str) or args['ticket'].count(':') != 1:
+        raise ValueError('Pass the exact image ticket and an upload_url from Figma upload_assets.')
+    url = args['upload_url']
+    parsed = urllib.parse.urlsplit(url if isinstance(url, str) else '')
+    # Only Figma's own upload endpoint, so a prompt can't send images elsewhere.
+    if (parsed.scheme != 'https' or parsed.netloc != 'mcp.figma.com' or parsed.fragment
+            or parsed.geturl() != url or not FIGMA_UPLOAD_PATH.fullmatch(parsed.path)):
+        raise ValueError('upload_url must be an upload URL returned by Figma upload_assets (https://mcp.figma.com/mcp/upload/.../submit).')
+    sid, rid = args['ticket'].split(':')
+    not_ready = 'No finished image for this ticket here yet. Call fetch_image with this ticket until it returns the image, then upload. Do not generate again.'
+    try:
+        folder, rid = request_paths({'session_id': sid, 'request_id': rid})
+    except ValueError as exc:
+        # Hosted mode creates the Mac copy only when the image is fetched.
+        raise ValueError(not_ready if 'Unknown session' in str(exc) else str(exc)) from None
+    path = folder / (rid + '.png')
+    if not path.is_file():
+        raise ValueError(not_ready)
+    data = path.read_bytes()
+    if len(data) > FIGMA_UPLOAD_LIMIT:
+        raise ValueError('Image exceeds the 10 MB Figma upload limit.')
+    request = urllib.request.Request(url, data=data, headers={'Content-Type': 'image/png'}, method='POST')
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
+            reply = response.read(4096).decode('utf-8', 'replace')
+    except urllib.error.HTTPError as exc:
+        raise ValueError('Figma rejected the upload (HTTP %s). Upload URLs work once; request a new one from upload_assets.' % exc.code) from None
+    except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ConnectionError):
+        raise ValueError('Could not reach Figma. Check the network, then request a new upload URL and retry.') from None
+    return {'content': [{'type': 'text', 'text': json.dumps({'uploaded': True, 'ticket': args['ticket'], 'figma_response': reply})}]}
+
+
 def dispatch(message):
     method = message.get('method')
     params = message.get('params') or {}
@@ -614,11 +667,13 @@ def dispatch(message):
         edit_schema['anyOf'] = [{'required':['reference_image']},{'required':['reference_ticket']}]
         return {'tools': [{'name': 'fetch_image', 'description': 'Return the existing image for the ticket from generate_image or edit_reference_image. Copy the ticket exactly. A queued/running status is successful, not a failure. Wait 20–30 seconds before fetching again. Never generate again or look up the newest image.', 'inputSchema': {'type':'object','properties':{'ticket':{'type':'string'}},'required':['ticket'],'additionalProperties':False}}, {'name': 'create_image_session', 'description': 'Optional advanced setup for edits or explicit recovery IDs. Skip this tool for ordinary text-to-image; call generate_image directly. Retain the returned session_id for all images in THIS chat. Never reuse another chat session.', 'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False}}, {'name': 'generate_image',
             'description': 'Generate a new image directly from a prompt. Do not create a session or supply IDs. For an edit use edit_reference_image. Two jobs run concurrently across all apps. Further requests enter a shared first-in-first-out queue and start automatically. Never resubmit queued jobs. If queued/running, wait 20–30 seconds then call fetch_image with its ticket; if still pending, wait before fetching again. Do not resubmit.' if desktop else 'Generate or edit one image through OmniRoute. For a new text-to-image request, omit session_id and request_id. The server creates an isolated session and returns both IDs. Never invent IDs or automatically repeat a generation, even if the call disconnects before returning IDs. For a follow-up in a known session, supply its exact session_id and omit request_id for a new image. Retain both for recovery. Use only reference_image explicitly provided or selected in THIS conversation; never use a recovered image as a reference unless the user asks. Supply reference_image to preserve a reference photo; without it this is text-to-image. Returns the image and saved path when ready. For slow Claude calls, follow the returned recovery instructions. Generation may take several minutes. Two image jobs run across all clients; further jobs queue automatically. Preserve requested quality; do not lower it on an error unless the user asks. For queued/running results, wait 20–30 seconds before fetching the same ticket; never submit duplicate requests. Usage may be billed.',
-            'inputSchema': text_schema}, {'name': 'edit_reference_image', 'description': 'Edit an explicitly selected reference using prompt and either reference_image (accessible Mac path or PNG/JPEG/WebP data URL) or reference_ticket (exact ticket returned in THIS chat). Omit session_id and request_id: server assigns them. Never select latest files or another chat output. Never replace a requested edit with text-only generation. Two jobs run concurrently across all apps. Further requests enter a shared first-in-first-out queue and start automatically. Never resubmit queued jobs. If queued/running, wait 20–30 seconds before fetch_image with the same ticket; never resubmit.', 'inputSchema': edit_schema}, {'name': 'recover_saved_image', 'description': 'Recover completed images after a connector timeout without generating again. Requires the exact session_id and request_id from the original generation call. Never recover by newest image, filename, or another conversation. There is no global image list. Use only on user request or once after a timeout. Do not repeatedly poll.', 'inputSchema': {'type': 'object', 'properties': {'session_id': {'type': 'string'}, 'request_id': {'type': 'string'}}, 'required': ['session_id', 'request_id'], 'additionalProperties': False}}]}
+            'inputSchema': text_schema}, {'name': 'edit_reference_image', 'description': 'Edit an explicitly selected reference using prompt and either reference_image (accessible Mac path or PNG/JPEG/WebP data URL) or reference_ticket (exact ticket returned in THIS chat). Omit session_id and request_id: server assigns them. Never select latest files or another chat output. Never replace a requested edit with text-only generation. Two jobs run concurrently across all apps. Further requests enter a shared first-in-first-out queue and start automatically. Never resubmit queued jobs. If queued/running, wait 20–30 seconds before fetch_image with the same ticket; never resubmit.', 'inputSchema': edit_schema}, {'name': 'upload_image_to_figma', 'description': 'Place a finished image in Figma without the user pasting it. First call Figma upload_assets with the fileKey (and nodeIds to fill existing frames, count = number of images), then call this once per returned upload URL with the matching ticket. Each URL works once. Fetch the image first if it is still queued or running.', 'inputSchema': {'type':'object','properties':{'ticket':{'type':'string','description':'Exact ticket of an image from this chat.'},'upload_url':{'type':'string','description':'One upload URL returned by Figma upload_assets.'}},'required':['ticket','upload_url'],'additionalProperties':False}}, {'name': 'recover_saved_image', 'description': 'Recover completed images after a connector timeout without generating again. Requires the exact session_id and request_id from the original generation call. Never recover by newest image, filename, or another conversation. There is no global image list. Use only on user request or once after a timeout. Do not repeatedly poll.', 'inputSchema': {'type': 'object', 'properties': {'session_id': {'type': 'string'}, 'request_id': {'type': 'string'}}, 'required': ['session_id', 'request_id'], 'additionalProperties': False}}]}
     if method == 'tools/call':
         try:
             if params.get('name') == 'create_image_session':
                 return create_session(params.get('arguments', {}))
+            if params.get('name') == 'upload_image_to_figma':
+                return upload_to_figma(params.get('arguments', {}))
             if params.get('name') == 'fetch_image':
                 args = params.get('arguments', {})
                 if set(args) != {'ticket'} or not isinstance(args['ticket'], str) or args['ticket'].count(':') != 1:

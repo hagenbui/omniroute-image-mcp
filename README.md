@@ -1,177 +1,150 @@
 # OmniRoute Image MCP
 
-Local stdio MCP connector for Claude Desktop, Claude Code and OpenCode. Version 1.7.0.
+Generate and edit images from Claude Desktop, Claude Code and OpenCode on macOS. Requests go to an OmniRoute (or compatible) image endpoint that you control, using GPT image models by default and Gemini when you ask for it.
 
-Requests go through your OmniRoute endpoint. OmniRoute uses its connected provider account to generate images. This repo contains no API keys, provider tokens, generated images or live jobs. Source launch.sh is the local version; the active installation now uses the hosted launcher described below.
+- Ask in plain language: "make a square poster of a teal boat at dusk".
+- Say "use Gemini", or "compare GPT and Gemini", to pick or compare models.
+- Edit an image by attaching it or by pointing at an earlier result in the same chat.
+- Long generations keep running if the chat disconnects; you get a ticket to fetch the result later, and nothing is resubmitted (or billed) twice.
 
-## Install the Claude Code plugin on macOS
+Standard library only; no packages to install for GPT. Gemini needs Pillow (below).
 
-To install the published plugin on a Mac configured for the hosted worker:
+## Requirements
 
-~~~sh
-claude plugin install omniroute-images --marketplace hagenbui/omniroute-image-mcp
-~~~
+- macOS with `/usr/bin/python3` (installed with the Xcode Command Line Tools: `xcode-select --install`).
+- An OmniRoute endpoint (or one that speaks the same image API) plus an API key for it. The connector calls `POST /v1/images/generations` and `/v1/images/edits` with JSON bodies (edits send the reference as a data URL in `images[].image_url`) and expects base64 images back. Checked against OmniRoute v3.8.55. OpenAI's own multipart edit API is not supported.
+- For Gemini: Pillow for that Python:
 
-On a Mac with the hosted bridge setup described below, run this from the checkout:
+  ```sh
+  /usr/bin/python3 -m pip install --user Pillow
+  ```
 
-~~~sh
-claude plugin install omniroute-images --marketplace "$PWD"
-claude mcp get plugin:omniroute-images:images
-~~~
+  Gemini often returns JPEG or WebP, which the connector converts to PNG. Without Pillow, Gemini requests are refused before anything is sent to your endpoint.
 
-The plugin runs the checkout's bridge and reads the private settings from `~/Library/Application Support/openai-image-mcp/image.env`. It uses the existing SSH host, image cache, and Claude Code ticket namespace. If Claude Code already has the manual `openai-images` registration, verify the plugin shows **Connected**, then remove just that registration with `claude mcp remove --scope user openai-images`. Keep the separate Claude Desktop Chat and OpenCode registrations.
+## 1. Install
 
-With a local directory marketplace, Claude Code loads edits from the checkout on the next launch or `/reload-plugins`. For distribution from a Git host, commit the plugin and bridge code, then use the repository's Git URL in place of `"$PWD"` on each Mac. In Claude Code, open `/plugin` → **Marketplaces** → **hagen-image-tools** and enable auto-update. Bump `version` in `.claude-plugin/plugin.json` for each published release. Claude refreshes enabled marketplaces after session startup. Deploy compatible worker changes to the worker host before releasing a plugin that needs them. [Claude Code update behavior](https://code.claude.com/docs/en/discover-plugins#keep-plugins-updated)
+```sh
+git clone https://github.com/hagenbui/omniroute-image-mcp.git
+mkdir -p "$HOME/Library/Application Support/openai-image-mcp"
+cd omniroute-image-mcp
+cp server.py bridge.py launch.sh "$HOME/Library/Application Support/openai-image-mcp/"
+cp image.env.example "$HOME/Library/Application Support/openai-image-mcp/image.env"
+chmod 600 "$HOME/Library/Application Support/openai-image-mcp/image.env"
+```
 
-## Current installation: hosted on the worker host (2026-11-17)
+## 2. Configure `image.env`
 
-The working Mac launcher now runs bridge.py over SSH to the worker host. Generation, persistent queue and primary image files live at ~/services/image-mcp on the worker host. OmniRoute is reached directly there on loopback port20128. The Mac bridge uploads explicit local references, returns inline images, caches returned images at their original Mac output location, and recovers old local tickets exactly.
+Open `~/Library/Application Support/openai-image-mcp/image.env` and set:
 
-The shared queue runs two jobs and holds up to32 waiting, across all clients using this server installation. Client connections can disconnect while workers continue on the worker host. This is a private SSH deployment, not a public HTTPS MCP URL: a native Claude web/mobile connection still needs an appropriate client bridge. A Mac or another device running a compatible SSH client is required to make tool calls.
+| Setting | What to put |
+| --- | --- |
+| `OMNIROUTE_IMAGE_BASE_URL` | Your endpoint, ending in `/v1`. Must be HTTPS unless it is `localhost`. |
+| `OMNIROUTE_IMAGE_API_KEY` | A key for that endpoint. Use a dedicated key. |
+| `OMNIROUTE_IMAGE_MODEL` | The GPT image model name exactly as your endpoint lists it. |
+| `OMNIROUTE_IMAGE_GEMINI_MODEL` | Optional. The Gemini image model name on your endpoint. Defaults to `antigravity/gemini-nano-banana-3` (Nano Banana 3); set `antigravity/gemini-3.1-flash-image` for the previous model. |
+| `OMNIROUTE_IMAGE_GEMINI_FALLBACK_MODEL` | Optional. Used once when the Gemini model reports no capacity (HTTP 503). Defaults to `antigravity/gemini-3.1-flash-image`; set it empty to turn the fallback off. The result names the model that made the image. |
+| `OMNIROUTE_IMAGE_OUTPUT_DIR` | Where images and tickets are stored. The default is fine. |
 
-### Add to another Mac
+If your endpoint is only reachable on another machine's localhost, forward it with SSH and use `http://127.0.0.1:20129/v1`:
 
-Install server.py, bridge.py, and launch-remote.sh in a private runtime directory, create image.env with local output directory settings, configure SSH alias worker-host for your own authorized key, and use launch-remote.sh instead of launch.sh in the client examples below. The new computer needs SSH authorization to the worker host. Do not copy private SSH keys or image.env into Git.
+```sh
+ssh -N -T -o ExitOnForwardFailure=yes -L 127.0.0.1:20129:127.0.0.1:20128 your-endpoint-host
+```
 
-The bridge sources local image.env for the old image output directory and optional OMNIROUTE_IMAGE_SSH_HOST (defaults to worker-host). The provider API key is kept in the worker host's private image.env; a new bridge-only computer does not require that key locally.
+## 3. Connect your client
 
-### Rollback on the existing Mac
+Each client passes its own name so tickets from different apps never mix. Replace `YOUR_USER` with your macOS user name (JSON does not expand `~`).
 
-The working runtime keeps launch-local.sh plus a dated backup. Replacing the live launch.sh with launch-local.sh restores the local implementation. Do this only when client activity is idle, then reconnect clients. Remote queued jobs must finish or be explicitly dealt with; do not regenerate them during rollback. Old local and remote tickets have different storage locations.
+**Claude Code (plugin)** — reads the `image.env` from step 2:
 
-### Verified
+```sh
+claude plugin marketplace add hagenbui/omniroute-image-mcp
+claude plugin install omniroute-images@hagen-image-tools
+```
 
-Remote core:30 tests passed with fake credentials and a localhost fake provider. Bridge:8 tests passed, including old recovery and atomic local cache. Real SSH initialization/tool discovery passed for Desktop, Code and OpenCode; exact old-image retrieval passed. Independent review found no blocking issues. A paid live reference edit was not run because automatic approval review rejected image export/quota use.
+**Claude Code (manual)**, if you prefer not to use the plugin:
 
-## New Claude Desktop setup on this Mac
+```sh
+claude mcp add --scope user openai-images -- /bin/sh "$HOME/Library/Application Support/openai-image-mcp/launch.sh" claude-code
+```
 
-The working installation is at ~/Library/Application Support/openai-image-mcp.
+**Claude Desktop** — add to `mcpServers` in `~/Library/Application Support/Claude/claude_desktop_config.json`, then quit and reopen Claude:
 
-Merge this entry into mcpServers in ~/Library/Application Support/Claude/claude_desktop_config.json, preserving other entries. Replace /Users/YOUR_USER with your actual home path; JSON does not expand ~ or $HOME.
-
-~~~json
+```json
 {
   "mcpServers": {
     "openai-images": {
       "command": "/bin/sh",
-      "args": [
-        "/Users/YOUR_USER/Library/Application Support/openai-image-mcp/launch.sh",
-        "claude-desktop"
-      ]
+      "args": ["/Users/YOUR_USER/Library/Application Support/openai-image-mcp/launch.sh", "claude-desktop"]
     }
   }
 }
-~~~
+```
 
-Fully quit and reopen Claude when image work is idle. A new chat uses the existing connection; it needs no separate installation.
+**OpenCode** — add to `~/.config/opencode/opencode.json`:
 
-For Claude Code:
-
-~~~sh
-claude mcp add --scope user openai-images -- /bin/sh "$HOME/Library/Application Support/openai-image-mcp/launch.sh" claude-code
-claude mcp get openai-images
-~~~
-
-If already registered, inspect the existing entry before replacing it.
-
-For OpenCode, merge into your existing configuration:
-
-~~~json
+```json
 {
   "mcp": {
-    "lcl-openai-images": {
+    "openai-images": {
       "type": "local",
-      "command": [
-        "/bin/sh",
-        "/Users/YOUR_USER/Library/Application Support/openai-image-mcp/launch.sh",
-        "opencode"
-      ],
+      "command": ["/bin/sh", "/Users/YOUR_USER/Library/Application Support/openai-image-mcp/launch.sh", "opencode"],
       "timeout": 660000
     }
   }
 }
-~~~
+```
 
-## Install on another Mac
+## Using it
 
-Requires /usr/bin/python3 and access to OmniRoute supporting /v1/images/generations and /v1/images/edits.
-
-1. Clone or copy this repository.
-2. For a fresh installation, copy server.py and launch.sh to ~/Library/Application Support/openai-image-mcp/.
-3. Copy image.env.example there as image.env, set your key and endpoint, then run:
-
-~~~sh
-chmod 600 "$HOME/Library/Application Support/openai-image-mcp/image.env"
-~~~
-
-4. Configure your client as above.
-
-The example loopback URL works only with a tunnel on that machine. Establish your own secure route or tunnel, for example:
-
-~~~sh
-ssh -N -T -o ExitOnForwardFailure=yes -L 127.0.0.1:20129:127.0.0.1:20128 YOUR_OMNIROUTE_SSH_HOST
-~~~
-
-Keep it running or manage it as a service. The SSH host must reach OmniRoute on its localhost port 20128.
-
-Remote endpoints require HTTPS; HTTP is allowed only for loopback. A proxied public endpoint may cut off long generations; the existing installation uses SSH to avoid that cutoff.
-
-## Tools and queue
-
-### Choose a model in chat
-
-| Ask your client | What it submits |
+| Ask | What happens |
 | --- | --- |
-| “Make a square Hội An poster with three lanterns and a teal boat.” | One GPT job (the default). |
-| “Use Gemini to make a square Hội An poster with three lanterns and a teal boat.” | One Gemini job. |
-| “Compare GPT and Gemini on this Hội An poster. Show both, then pick the one that best follows the brief.” | Two jobs with the same prompt and settings, one per model. The client fetches and labels each result. |
+| "Make a square poster with three lanterns and a teal boat." | One GPT image. |
+| "Use Gemini to make …" | One Gemini image. |
+| "Compare GPT and Gemini on this poster." | One job per model with the same prompt and settings; both are shown and labelled. |
+| "Make the boat red" (after an image in this chat) | An edit of that image. |
+| "Put it in Figma: <file link>" or "fill the Hero frame with it" | The image is placed in that Figma file, or set as that frame's fill. |
 
-`generate_image` and `edit_reference_image` accept an optional `model` of `gpt` or `gemini`. Each job has its own ticket. If GPT fails, the client asks “Would you like to try Gemini?” and waits for your answer. If you already asked for both, the client uses the existing Gemini ticket. If GPT times out with an unknown outcome, recover its ticket before deciding whether to spend quota on another image.
+Tools the client sees: `generate_image`, `edit_reference_image`, `fetch_image`, `upload_image_to_figma`, plus `create_image_session` and `recover_saved_image` for clients that manage IDs themselves. Sizes are `1024x1024`, `1536x1024` and `1024x1536`; quality is `low`, `medium` or `high`.
 
-The GPT selection uses `OMNIROUTE_IMAGE_MODEL`. Gemini uses the `antigravity/gemini-3.1-flash-image` route, which must be enabled in OmniRoute. The Gemini worker checks for Pillow with JPEG and WebP support before submitting a provider request. The worker converts these responses to PNG so you can fetch, cache and edit them by ticket. The Mac SSH bridge needs only the standard library. For hosted installations, update `server.py` on both the bridge (tool discovery) and the worker (execution) using the update procedure below.
+**Queue.** Two images generate at a time per installation folder; up to 32 more wait in line and start automatically. The Claude Code plugin runs from its own folder, so it has a separate queue from Claude Desktop and OpenCode; use the manual Claude Code setup if you want one shared queue. If a call returns `queued` or `running`, the client waits 20–30 seconds and fetches the same ticket. It never resubmits.
 
-### Available tools
+**If a GPT image fails**, the client asks before trying Gemini instead.
 
-- generate_image: new image from a prompt; omit IDs.
-- edit_reference_image: prompt plus reference_image (accessible file path or PNG/JPEG/WebP data URL), or exact reference_ticket returned in THIS chat.
-- fetch_image: retrieve an existing result by its exact ticket.
-- create_image_session and recover_saved_image: compatibility tools for explicit-ID clients.
+**Sending images to Figma.** With Figma's MCP connector also connected, Claude can place results in Figma for you. It asks Figma's `upload_assets` for upload links (passing frame IDs to fill existing frames), then `upload_image_to_figma` sends each saved PNG to its link. Only `https://mcp.figma.com/mcp/upload/…` links are accepted, each link works once, and images can be up to 10 MB. Works in Claude Desktop chat as well as Claude Code. In hosted mode the upload runs from the Mac's copy, so fetch the image first.
 
-Long calls return a ticket while a detached worker continues. Never resubmit merely because a job is queued or slow; fetch its exact ticket. Images and metadata are saved under the output directory, separated by client/session.
+## Hosted mode (optional)
 
-Two workers run across clients sharing one installed runtime directory. Extra jobs queue FIFO, up to 32 waiting. Separate installations have independent queues. OmniRoute chooses provider accounts; two workers do not guarantee separate-account routing.
+Run generation on an always-on machine (Linux or Mac) and keep only a thin bridge on each Mac. Jobs then survive the Mac sleeping, and several Macs share one queue and one API key.
 
-## Development and updates
+1. On the worker machine, install `server.py` and a complete `image.env` (endpoint, API key, model names including `OMNIROUTE_IMAGE_GEMINI_MODEL`, output folder) in `~/services/image-mcp`, and make sure `python3` is available there, with Pillow if you use Gemini.
+2. On each Mac, follow steps 1–2 above but leave out the API key, and set `OMNIROUTE_IMAGE_SSH_HOST` to an SSH alias for the worker that logs in with your key without a password prompt.
 
-~~~sh
-PYTHONDONTWRITEBYTECODE=1 python3 test_server.py
-~~~
+`launch.sh` switches to hosted mode whenever `OMNIROUTE_IMAGE_SSH_HOST` is set; client configs stay the same. In hosted mode the Mac also:
 
-Tests use temporary output, fake credentials, mocked responses and a localhost-only provider. No paid generation. Subprocess tests need permission to bind a localhost socket. Queue/lock artifacts are ignored by Git.
+- keeps a local copy of each finished image and, on macOS 15 or later, moves copies untouched for 30 days to the Trash (the worker keeps the originals; images you made earlier in local mode are never touched);
+- can save a Finder-visible copy of each image: set `OMNIROUTE_IMAGE_EXPORT_DIR`, and ask for a `project_folder` to group images by project.
 
-Editing this repo does not change the live installation. Before replacing installed files, back up the existing files and client configs and acquire an exclusive lock on the live runtime's .generation.lock. Wait for every active/queued worker to finish. Keep image.env, keys and outputs private. Do not overwrite the live runtime while jobs run.
+To restrict the worker to Tailscale peers, put `require_tailnet.py` next to `server.py` on a Linux worker with Tailscale and iproute2, and make this the first line of the worker's `image.env`:
 
-The launcher is Mac-specific (/usr/bin/python3); other operating systems need an adapted launcher and configuration.
+```sh
+python3 "$HOME/services/image-mcp/require_tailnet.py" || exit 1
+```
 
 ## Limits
 
-- This is a local stdio connector, not a remote HTTP MCP service. Web/phone access requires a suitable bridge to the host computer.
-- Reference paths must be readable on that host. Cowork VM /mnt paths need a host copy or image data URL.
-- Client namespaces and tickets prevent accidental mixing, not access by another process running as the same OS user.
-- Jobs survive client disconnects, but reboot or worker termination can leave unknown outcomes; jobs are not automatically replayed.
-- Upstream timeouts may still be billed. Usage is recorded only when supplied by the provider.
-- codex/gpt-5.6-sol is the native model behind the older codex/gpt-5.6-sol-image catalog alias. The deployed per-account inventory filter rejected that alias; do not restore it without verification.
+- macOS only on the client side; the launcher uses `/usr/bin/python3`.
+- This is a local stdio connector, not a hosted HTTPS MCP server, so it doesn't work from Claude on the web or phone.
+- Reference images must be readable on the Mac (or worker, in hosted mode). Files inside a Cowork VM need copying to the Mac first.
+- A job interrupted by a reboot ends with an unknown outcome and is not replayed. A timed-out request may still be billed by your provider.
+- Client separation prevents accidental mixing; it is not a security boundary between processes running as the same macOS user.
 
-## SSH idle-disconnect fix (2026-11-17)
+## Development
 
-The Mac MCP bridge stays running without holding an idle SSH session. Discovery and ping are local; each actual remote tool call opens its own SSH connection and closes it afterward. A connection failure returns a tool error and does not replay the paid request. The next call opens a fresh connection. Generation requests have known IDs before submission so failures can include an exact recovery ticket. Real tests verified two successive SSH calls and idle ping for all three clients; eight bridge tests pass. New paid generation was not part of this verification.
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_server test_bridge test_outputs
+```
 
-## SSH response deadline (2026-11-18)
+Tests use fake credentials, temporary folders and a localhost fake provider; nothing is billed. `test_hosted_e2e.py` runs against a real worker over SSH: set `OMNIROUTE_IMAGE_SSH_HOST` to a worker you own first. It uses fake credentials and no provider requests.
 
-Each tool connection has a50-second overall deadline, including connection setup and response transfer. Expiry closes only the local SSH child; already submitted remote workers continue. Errors retain the exact known ticket and never resubmit. Nine bridge tests pass; focused review also simulated a real sleeping transport and confirmed deadline exit with no retry.
-
-## MCP1.6.2: separate submission from image transfer
-
-The hosted environment sets OMNIROUTE_IMAGE_RESPONSE_WAIT_SECONDS=0. Submission returns a durable ticket immediately; pending fetches return successful queued/running state without waiting for rendering. Clients wait20–30seconds before fetching the same ticket again. Completed results keep full image quality and original files. SSH-C compresses transport; the50-second transport deadline remains a guard against genuine network stalls. Mac/local installations default to the previous38-second wait unless explicitly configured otherwise.
-
-Verification:32 core tests and9 bridge tests; real SSH synthetic-provider integration returned a ticket in2.03seconds and a1.97MB inline PNG+Mac cache in13.23seconds total. This integration uses fake credentials and no OpenAI requests. Run test_hosted_e2e.py only when the configured worker-host SSH destination is yours and temporary diagnostic processes are acceptable. Ordinary unit tests do not need SSH. No new paid live generation was used for this repair.
+Editing the repo doesn't change an installed copy. To update, wait until no images are generating, copy the changed files into the install folder (and the worker, in hosted mode), then restart your clients. For plugin releases, bump `version` in `.claude-plugin/plugin.json`.

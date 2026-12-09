@@ -6,7 +6,7 @@
     {
       "name": "omniroute-images",
       "source": "./",
-      "description": "Generate, edit, and compare GPT and Gemini images through the hosted OmniRoute worker."
+      "description": "Generate, edit, and compare GPT and Gemini images through an OmniRoute-compatible image endpoint."
     }
   ]
 }

@@ -3,7 +3,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
-import os,json,uuid,base64,struct,zlib,io
+import os,json,uuid,base64,struct,zlib,io,time
 from unittest.mock import patch, Mock
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 spec=importlib.util.spec_from_file_location('bridge',pathlib.Path(__file__).with_name('bridge.py'))
@@ -12,7 +12,7 @@ class Test(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        env=patch.dict(os.environ,{'OMNIROUTE_IMAGE_OUTPUT_DIR':self.temp.name,'OMNIROUTE_IMAGE_CLIENT':'claude-desktop'})
+        env=patch.dict(os.environ,{'OMNIROUTE_IMAGE_OUTPUT_DIR':self.temp.name,'OMNIROUTE_IMAGE_CLIENT':'claude-desktop','OMNIROUTE_IMAGE_SSH_HOST':'worker'})
         env.start();self.addCleanup(env.stop)
     def test_generated_paths_blocked_but_exact_legacy_ticket_recovers(self):
         sid,rid=str(uuid.uuid4()),str(uuid.uuid4())
@@ -128,4 +128,61 @@ class Test(unittest.TestCase):
     def test_unreadable_reference_does_not_reach_remote(self):
         with self.assertRaises(ValueError):
             bridge.prepare({'method':'tools/call','params':{'name':'edit_reference_image','arguments':{'reference_image':'/no-file.png'}}})
+    def test_cache_sessions_untouched_for_30_days_go_to_trash(self):
+        sessions=pathlib.Path(self.temp.name)/'clients/claude-desktop/sessions'
+        old,recent,mixed=(sessions/str(uuid.uuid4()) for _ in range(3))
+        month=time.time()-31*86400
+        for folder in (old,recent,mixed):
+            folder.mkdir(parents=True);(folder/'a.png').write_bytes(b'x');(folder/'.session').write_text('s')
+        for path in (old/'a.png',old/'.session',old,mixed/'a.png',mixed):
+            os.utime(path,(month,month))
+        with patch.object(bridge.subprocess,'run') as run:
+            bridge.prune_cache()
+        run.assert_called_once_with(['/usr/bin/trash',str(old.resolve())],check=False,capture_output=True)
+        with patch.object(bridge.subprocess,'run') as run:
+            (old/'a.png').unlink();(old/'.session').unlink();old.rmdir();recent.rename(sessions/'x');mixed.rename(sessions/'y')
+            bridge.prune_cache()
+        run.assert_not_called()
+    def test_prune_keeps_local_mode_originals(self):
+        sessions=pathlib.Path(self.temp.name)/'clients/claude-desktop/sessions'
+        local,cached=(sessions/str(uuid.uuid4()) for _ in range(2))
+        month=time.time()-31*86400
+        for folder,meta in ((local,{'path':'x'}),(cached,{'path':'x','remote_path':'/r.png'})):
+            folder.mkdir(parents=True);(folder/'a.png').write_bytes(b'x');(folder/'.session').write_text('s')
+            (folder/'a.json').write_text(json.dumps(meta))
+        (local/'a.state.json').write_text('{}')
+        for folder in (local,cached):
+            for path in (*folder.iterdir(),folder): os.utime(path,(month,month))
+        with patch.object(bridge.subprocess,'run') as run:
+            bridge.prune_cache()
+        run.assert_called_once_with(['/usr/bin/trash',str(cached.resolve())],check=False,capture_output=True)
+    def test_figma_upload_runs_on_the_mac_not_the_worker(self):
+        message={'jsonrpc':'2.0','id':9,'method':'tools/call','params':{'name':'upload_image_to_figma','arguments':{'ticket':'a:b','upload_url':'x'}}}
+        send=Mock()
+        with patch.object(bridge,'remote_call') as remote, patch.object(bridge,'dispatch',return_value={'content':[]}) as local:
+            bridge.handle(message,send)
+        remote.assert_not_called(); local.assert_called_once()
+        self.assertEqual(send.call_args[0][0]['result'],{'content':[]})
+    def test_figma_upload_from_hosted_cache_end_to_end(self):
+        def chunk(kind,data):
+            return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+        png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',1,1,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(b'\0\xff\0\0\xff'))+chunk(b'IEND',b'')
+        sid,rid=str(uuid.uuid4()),str(uuid.uuid4())
+        url='https://mcp.figma.com/mcp/upload/002bb803-5e92-420f-bf91-873b3e702760/submit?scaleMode=FIT'
+        call=lambda i:{'jsonrpc':'2.0','id':i,'method':'tools/call','params':{'name':'upload_image_to_figma','arguments':{'ticket':sid+':'+rid,'upload_url':url}}}
+        send=Mock()
+        with patch.object(__import__("urllib.request").request,'urlopen') as upstream:
+            bridge.handle(call(1),send)  # nothing cached yet: must say fetch, never "create a session"
+            text=send.call_args[0][0]['result']['content'][0]['text']
+            self.assertIn('fetch_image',text); self.assertNotIn('create_image_session',text)
+            upstream.assert_not_called()
+        bridge.cache_result(json.dumps({'id':1,'result':{'content':[{'type':'text','text':json.dumps({'session_id':sid,'request_id':rid,'path':'/r.png','ticket':sid+':'+rid})},{'type':'image','mimeType':'image/png','data':base64.b64encode(png).decode()}]}}))
+        opener=Mock(); opener.open.return_value=io.BytesIO(b'{}')
+        with patch.object(__import__("urllib.request").request,'build_opener',return_value=opener):
+            bridge.handle(call(2),send)
+        self.assertFalse(send.call_args[0][0]['result'].get('isError'),send.call_args)
+        self.assertEqual(opener.open.call_args[0][0].data,png)
+    def test_prune_failure_never_breaks_the_bridge(self):
+        with patch.object(bridge,'client_root',side_effect=OSError('gone')):
+            bridge.prune_cache()
 if __name__=='__main__':unittest.main()

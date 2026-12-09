@@ -38,7 +38,7 @@ env={'OMNIROUTE_IMAGE_API_KEY':'fake-diagnostic-only','OMNIROUTE_IMAGE_BASE_URL'
 print(root)
 """
 payload={'server.py':(HERE/'server.py').read_text(),'provider.py':PROVIDER}
-remote_root=subprocess.check_output(['ssh','-T','-o','BatchMode=yes','worker-host','python3 -c '+shlex.quote(setup)],input=json.dumps(payload),text=True).strip()
+remote_root=subprocess.check_output(['ssh','-T','-o','BatchMode=yes',os.environ['OMNIROUTE_IMAGE_SSH_HOST'],'python3 -c '+shlex.quote(setup)],input=json.dumps(payload),text=True).strip()
 assert remote_root.startswith('/tmp/image-mcp-e2e-')
 original_popen=subprocess.Popen
 def routed(args,**kwargs):
@@ -74,4 +74,4 @@ try:
   else:raise AssertionError('Synthetic image never returned')
 finally:
  cleanup="from pathlib import Path;import shutil;p=Path("+repr(remote_root)+");assert p.name.startswith('image-mcp-e2e-');shutil.rmtree(p)"
- subprocess.run(['ssh','-T','-o','BatchMode=yes','worker-host','python3 -c '+shlex.quote(cleanup)],check=True)
+ subprocess.run(['ssh','-T','-o','BatchMode=yes',os.environ['OMNIROUTE_IMAGE_SSH_HOST'],'python3 -c '+shlex.quote(cleanup)],check=True)
