@@ -1,12 +1,12 @@
 {
   "name": "hagen-image-tools",
   "owner": { "name": "Hagen Bui" },
-  "metadata": { "description": "Claude plugins for Hagen's image-generation tools." },
+  "metadata": { "description": "Claude plugins for Hagen's image and video tools." },
   "plugins": [
     {
       "name": "omniroute-images",
       "source": "./",
-      "description": "Generate, edit, and compare GPT and Gemini images through an OmniRoute-compatible image endpoint."
+      "description": "Generate and edit images through OmniRoute and animate them with Google Flow."
     }
   ]
 }

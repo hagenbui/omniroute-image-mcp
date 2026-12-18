@@ -35,7 +35,7 @@ def configuration(selection='gpt'):
     if selection == 'gemini':
         return url, os.environ.get('OMNIROUTE_IMAGE_GEMINI_MODEL', '').strip() or 'antigravity/gemini-nano-banana-3'
     if selection != 'gpt':
-        raise ValueError('Choose model gpt or gemini.')
+        raise ValueError('Choose auto, gpt, or gemini.')
     model = os.environ.get('OMNIROUTE_IMAGE_MODEL')
     if not isinstance(model, str) or not model.strip():
         raise ValueError('Set OMNIROUTE_IMAGE_MODEL in image.env.')
@@ -47,8 +47,8 @@ SCHEMA = {
         'request_id': {'type': 'string', 'description': 'Omit for ordinary generate_image calls. Explicit IDs must be canonical UUIDs. Retain for exact recovery after timeout. Never reuse for different inputs.'},
         'reference_image': {'type': 'string', 'description': 'Optional reference image: absolute path on this Mac or a base64 data URL (PNG/JPEG/WebP). In OpenCode, use the readable local-copy path supplied by the attachment handoff for this conversation; do not ask the user to save the attachment or provide its path again. For Cowork VM paths, first copy the file to an accessible Mac path. Never invent a path or base64.'},
         'prompt': {'type': 'string', 'minLength': 1, 'maxLength': 32000},
-        'model': {'type': 'string', 'enum': ['gpt', 'gemini'], 'default': 'gpt',
-                  'description': 'Default to GPT. Use Gemini when specifically requested. For an explicit comparison, call this tool once per model with identical prompt, settings and reference. Keep each ticket, fetch both, and label each result. After a confirmed GPT failure, ask before submitting Gemini. Never duplicate a comparison job.'},
+        'model': {'type': 'string', 'enum': ['auto','gpt','gemini'], 'default': 'auto',
+                  'description': 'Default auto tries Nano Banana 3, then GPT once on a confirmed provider refusal. Explicit gpt or gemini pins the model. For an explicit comparison, call this tool once per model with identical prompt, settings and reference. Keep each ticket, fetch both, and label each result. After a confirmed GPT failure, ask before submitting Gemini. Never duplicate a comparison job.'},
         'size': {'type': 'string', 'enum': ['1024x1024', '1536x1024', '1024x1536'], 'default': '1024x1024'},
         'quality': {'type': 'string', 'enum': ['low', 'medium', 'high'], 'default': 'medium'},
         'background': {'type': 'string', 'enum': ['auto', 'opaque', 'transparent'], 'default': 'auto', 'description': 'Codex image routes support only auto; OmniRoute does not forward explicit background values for that provider.'},
@@ -272,7 +272,8 @@ def generate(args):
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 32000:
         raise ValueError('Supply a prompt between 1 and 32000 characters.')
     folder, rid = request_paths(args)
-    selection = args.get('model', 'gpt')
+    mode = args.get('model', 'auto')
+    selection = 'gemini' if mode == 'auto' else mode
     base_url, model = configuration(selection)
     if selection == 'gemini':
         try:
@@ -289,11 +290,6 @@ def generate(args):
             raise ValueError('Invalid ' + field)
         payload[field] = value
     background_note = ''
-    if model.startswith(('codex/', 'cx/')):
-        if payload['background'] != 'auto':
-            background_note = (' Requested background=' + payload['background'] +
-                ' was not applied: this OmniRoute Codex route uses backend defaults. Do not claim transparency or opacity is guaranteed.')
-        del payload['background']
     key = os.environ.get('OMNIROUTE_IMAGE_API_KEY', '').strip()
     if not key:
         raise ValueError('Set OMNIROUTE_IMAGE_API_KEY in image.env, then restart the MCP connection.')
@@ -313,11 +309,15 @@ def generate(args):
             marker.write('Request reserved; recover using this session_id and request_id.')
     except FileExistsError:
         raise ValueError('This request ID was already submitted. Recover this exact session/request; do not resubmit it.') from None
-    # Nano Banana 3 is often out of capacity; that refusal comes before any generation, so one fallback is safe.
-    fallback = os.environ.get('OMNIROUTE_IMAGE_GEMINI_FALLBACK_MODEL', 'antigravity/gemini-3.1-flash-image').strip()
-    models = [model] + ([fallback] if selection == 'gemini' and fallback and fallback != model else [])
+    selections = ['gemini', 'gpt'] if mode == 'auto' else [selection]
     started = time.monotonic()
-    for attempt, model in enumerate(models):
+    for attempt, selection in enumerate(selections):
+        base_url, model = configuration(selection)
+        if model.startswith(('codex/', 'cx/')):
+            if payload['background'] != 'auto':
+                background_note += (' Requested background=' + payload['background'] +
+                    ' was not applied: this OmniRoute Codex route uses backend defaults. Do not claim transparency or opacity is guaranteed.')
+            del payload['background']
         payload['model'] = model
         request = urllib.request.Request(
             base_url + endpoint,
@@ -346,9 +346,11 @@ def generate(args):
                 raw = exc.read(16384).decode(errors='replace')
             except (OSError, http.client.HTTPException):
                 raw = ''
+            code = None
             try:
                 parsed = json.loads(raw)
                 error = parsed.get('error', parsed) if isinstance(parsed, dict) else parsed
+                code = error.get('code') if isinstance(error, dict) else None
                 detail = error.get('message', error.get('detail', '')) if isinstance(error, dict) else error
                 if not isinstance(detail, str):
                     detail = ''
@@ -360,9 +362,11 @@ def generate(args):
             if not detail:
                 detail = ('Gateway/provider failure; the server returned no JSON error details.'
                           if exc.code >= 500 else 'Request rejected by OmniRoute.')
-            if exc.code == 503 and 'no capacity' in detail.lower() and attempt + 1 < len(models):
-                background_note += (' %s had no capacity, so this image used the fallback model %s. Label it with that model.'
-                                    % (model, models[attempt + 1]))
+            refused = exc.code in (401, 403, 429) or (exc.code == 503 and 'no capacity' in detail.lower())
+            refused |= exc.code in (400,404) and code == 'model_not_found'
+            refused |= exc.code == 400 and detail.lower() == 'no credentials for image provider: ' + model.split('/')[0].lower()
+            if refused and attempt + 1 < len(selections):
+                background_note += f' {model} returned HTTP {exc.code}; GPT fallback used.'
                 continue
             raise (OutcomeUnknown if exc.code >= 500 or exc.code == 408 else ValueError)('OmniRoute HTTP %s: %s Do not automatically retry or reduce quality; check recovered images before resubmitting.' % (exc.code, detail)) from None
         except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ConnectionError):
@@ -421,6 +425,8 @@ def request_status(folder, rid):
     state.update(session_id=folder.name, request_id=rid, ticket=folder.name + ":" + rid)
     state['next_step'] = ('The worker continues independently. Wait 20–30 seconds before fetch_image with this ticket; repeat only while queued/running. Never regenerate this request.' if state['status'] in ('queued', 'running')
                           else 'Do not automatically regenerate. A submitted request may have been billed; an intentional retry needs a new request_id.')
+    if state['status'] == 'not_found':
+        state['next_step'] = 'No job record or saved image for this ticket in this client. Check the original submission error and ticket. Do not automatically regenerate.'
     if state['status'] == 'failed' and state.get('selection') == 'gpt' and state.get('submitted'):
         state['next_step'] += ' If Gemini was already requested for this comparison, use its existing ticket. Otherwise ask the user "Would you like to try Gemini?" and wait for confirmation.'
     return {'isError': state['status'] not in ('queued', 'running'),
@@ -492,7 +498,7 @@ def run_detached(args, global_lock, admission_guard=None):
                 if any(root in ref_path.parents for root in (output_root() / 'sessions', output_root() / 'clients')) and ref_path.parent != folder:
                     raise ValueError('Selected generated reference belongs to another session; use its exact reference_ticket.')
             queued_args['reference_image'] = reference_data_url(args['reference_image'])
-        write_state(state_path, {'status': 'queued', 'submitted': False, 'selection': args.get('model', 'gpt'), 'fingerprint': fingerprint(args)})
+        write_state(state_path, {'status': 'queued', 'submitted': False, 'selection': args.get('model', 'auto'), 'fingerprint': fingerprint(args)})
         atomic_json(job, {'args':queued_args, 'reference_path':args.get('reference_image') if args.get('reference_image') and not args['reference_image'].startswith('data:') else None})
         queue = ROOT / 'queue'
         queue.mkdir(mode=0o700, exist_ok=True)
@@ -699,8 +705,8 @@ def dispatch(message):
                     except BlockingIOError:
                         raise ValueError('Image connector maintenance in progress; wait before submitting.') from None
                     args = dict(params.get('arguments', {}))
-                    if args.get('model', 'gpt') not in SCHEMA['properties']['model']['enum']:
-                        raise ValueError('Choose model gpt or gemini.')
+                    if args.get('model', 'auto') not in SCHEMA['properties']['model']['enum']:
+                        raise ValueError('Choose auto, gpt, or gemini.')
                     if params.get('name') == 'edit_reference_image':
                         ticket = args.pop('reference_ticket', None)
                         if ticket is not None:
