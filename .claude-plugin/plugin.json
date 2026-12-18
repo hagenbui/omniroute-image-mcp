@@ -1,8 +1,8 @@
 {
   "name": "omniroute-images",
-  "version": "1.7.1",
+  "version": "1.8.1",
   "author": { "name": "Hagen Bui" },
-  "description": "Generate, edit, recover, and compare GPT and Gemini images through an OmniRoute-compatible image endpoint on macOS.",
+  "description": "Generate and edit images through OmniRoute and turn them into videos with Google Flow on macOS.",
   "mcpServers": {
     "images": {
       "command": "/bin/sh",
@@ -11,6 +11,10 @@
         "claude-code",
         "${HOME}/Library/Application Support/openai-image-mcp/image.env"
       ]
+    },
+    "google-flow": {
+      "command": "/bin/sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/launch-flow.sh"]
     }
   }
 }

@@ -218,6 +218,7 @@ class Tests(unittest.TestCase):
         self.assertNotIn('try Gemini', json.loads(result['content'][0]['text'])['next_step'])
 
     def test_rejection_is_failed_not_running(self):
+        self.args['model'] = 'gpt'
         error = urllib.error.HTTPError('http://test', 400, 'bad', {}, io.BytesIO(b'{"error":{"message":"bad request"}}'))
         self.assertEqual(self.run_worker(error=error)['status'], 'failed')
         status = json.loads(s.request_status(self.folder, self.rid)['content'][0]['text'])
@@ -233,7 +234,7 @@ class Tests(unittest.TestCase):
             return Mock()
         with patch.object(s, 'ROOT', Path(self.tmp.name)), patch.object(s.urllib.request, 'urlopen', side_effect=provider), patch.object(s.subprocess, 'Popen', side_effect=spawn):
             tickets = []
-            for extra in ({}, {'model':'gemini'}):
+            for extra in ({'model':'gpt'}, {}):
                 result = s.dispatch({'method':'tools/call', 'params':{'name':'generate_image','arguments':dict(prompt='three lanterns', **extra)}})
                 self.assertFalse(result.get('isError'), result)
                 tickets.append(json.loads(result['content'][0]['text'])['ticket'])
@@ -246,34 +247,59 @@ class Tests(unittest.TestCase):
         with patch.dict(os.environ, {'OMNIROUTE_IMAGE_GEMINI_MODEL': 'acme/gemini-image'}):
             self.assertEqual(s.configuration('gemini')[1], 'acme/gemini-image')
 
-    def gemini_attempts(self, error_body, env=None):
+    def gemini_attempts(self, error_body, env=None, model=None, status=503):
         calls = []
         def provider(request, **kwargs):
             calls.append(json.loads(request.data)['model'])
             if len(calls) == 1:
-                raise urllib.error.HTTPError('http://test', 503, 'unavailable', {}, io.BytesIO(error_body))
+                raise urllib.error.HTTPError('http://test', status, 'unavailable', {}, io.BytesIO(error_body))
             return Response(json.dumps(PAYLOAD).encode())
         with patch.dict(os.environ, env or {}), patch.object(s.urllib.request, 'urlopen', side_effect=provider):
             try:
-                result = s.generate(dict(self.args, model='gemini'))
+                result = s.generate(dict(self.args, **({'model':model} if model else {})))
             except s.OutcomeUnknown as exc:
                 result = exc
         return calls, result
 
-    def test_nano_banana_without_capacity_falls_back_to_gemini_3_1(self):
+    def test_nano_banana_without_capacity_falls_back_to_gpt(self):
         calls, result = self.gemini_attempts(b'{"error":{"message":"No capacity available for model gemini-nano-banana-3 on the server"}}')
-        self.assertEqual(calls, ['antigravity/gemini-nano-banana-3', 'antigravity/gemini-3.1-flash-image'])
+        self.assertEqual(calls, ['antigravity/gemini-nano-banana-3', 'codex/test-image'])
         info = json.loads(result['content'][0]['text'])
-        self.assertEqual(info['model'], 'antigravity/gemini-3.1-flash-image')
+        self.assertEqual(info['model'], 'codex/test-image')
         self.assertIn('fallback', info['note'])
+
+    def test_missing_primary_model_falls_back_once(self):
+        calls, result = self.gemini_attempts(b'{"error":{"code":"model_not_found"}}', status=404)
+        self.assertEqual(calls, ['antigravity/gemini-nano-banana-3','codex/test-image'])
+        self.assertEqual(json.loads(result['content'][0]['text'])['model'], 'codex/test-image')
+
+    def test_missing_ticket_reports_no_job_record(self):
+        result = s.request_status(self.folder, self.rid)
+        status = json.loads(result['content'][0]['text'])
+        self.assertEqual(status['status'], 'not_found')
+        self.assertIn('No job record', status['next_step'])
+
+    def test_missing_image_credentials_falls_back_once(self):
+        ref = self.folder / 'reference.png'
+        ref.write_bytes(PNG)
+        self.args['reference_image'] = str(ref)
+        calls, result = self.gemini_attempts(b'{"error":{"message":"No credentials for image provider: antigravity"}}', status=400)
+        self.assertEqual(calls, ['antigravity/gemini-nano-banana-3', 'codex/test-image'])
+
+        info = json.loads(result['content'][0]['text'])
+        self.assertEqual(info['reference_sha256'], s.hashlib.sha256(PNG).hexdigest())
+
+    def test_bad_image_does_not_trigger_fallback(self):
+        with self.assertRaisesRegex(ValueError, 'HTTP 400'):
+            self.gemini_attempts(b'{"error":{"message":"Invalid image"}}', status=400)
 
     def test_other_gemini_failures_do_not_fall_back(self):
         calls, result = self.gemini_attempts(b'{"error":{"message":"upstream exploded"}}')
         self.assertEqual(calls, ['antigravity/gemini-nano-banana-3'])
         self.assertIsInstance(result, s.OutcomeUnknown)
 
-    def test_empty_fallback_setting_disables_fallback(self):
-        calls, result = self.gemini_attempts(b'{"error":{"message":"No capacity available"}}', {'OMNIROUTE_IMAGE_GEMINI_FALLBACK_MODEL': ''})
+    def test_explicit_gemini_disables_fallback(self):
+        calls, result = self.gemini_attempts(b'{"error":{"message":"No capacity available"}}', model='gemini')
         self.assertEqual(calls, ['antigravity/gemini-nano-banana-3'])
         self.assertIsInstance(result, s.OutcomeUnknown)
 
@@ -342,8 +368,8 @@ class Tests(unittest.TestCase):
                 tools = {t['name']:t for t in s.dispatch({'method':'tools/list'})['tools']}
                 for name in ('generate_image','edit_reference_image'):
                     field = tools[name]['inputSchema']['properties']['model']
-                    self.assertEqual(field['default'], 'gpt')
-                    self.assertEqual(field['enum'], ['gpt','gemini'])
+                    self.assertEqual(field['default'], 'auto')
+                    self.assertEqual(field['enum'], ['auto','gpt','gemini'])
                     self.assertIn('once per model', field['description'])
 
     def test_gemini_returns_recoverable_png_for_jpeg_and_webp(self):
